@@ -1,19 +1,75 @@
-import pkg from 'pg';
-const { Pool } = pkg;
+import { Sequelize, DataTypes } from 'sequelize';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
-const pool = new Pool({
-  user: process.env.DB_USER,
-  host: process.env.DB_HOST,
-  database: process.env.DB_NAME,
-  password: process.env.DB_PASSWORD,
-  port: process.env.DB_PORT,
+// Koneksi Sequelize ke PostgreSQL
+export const sequelize = new Sequelize(
+  process.env.DB_NAME,
+  process.env.DB_USER,
+  process.env.DB_PASSWORD,
+  {
+    host: process.env.DB_HOST,
+    port: process.env.DB_PORT,
+    dialect: 'postgres',
+    logging: false
+  }
+);
+
+// Model Court (Lapangan)
+export const Court = sequelize.define('Court', {
+  name: { type: DataTypes.STRING, allowNull: false },
+  sport: { type: DataTypes.STRING, allowNull: false },
+  price: { type: DataTypes.INTEGER, allowNull: false },
+  image: { type: DataTypes.STRING },
+  location: { type: DataTypes.STRING },
+  facilities: { type: DataTypes.TEXT },
+  available_slots: { type: DataTypes.TEXT } // daftar jam dalam format JSON string
 });
 
-pool.on('connect', () => {
-  console.log('📦 Berhasil terhubung ke database PostgreSQL!');
-});
+// Model Booking (Pemesanan)
+export const Booking = sequelize.define(
+  'Booking',
+  {
+    user_name: { type: DataTypes.STRING, allowNull: false },
+    booking_date: { type: DataTypes.STRING, allowNull: false },
+    time_slot: { type: DataTypes.STRING, allowNull: false },
+    amount: { type: DataTypes.INTEGER, allowNull: false },
+    status: { type: DataTypes.STRING, defaultValue: 'Terkonfirmasi' }
+  },
+  {
+    // Cegah double-booking di level database
+    indexes: [{ unique: true, fields: ['court_id', 'booking_date', 'time_slot'] }]
+  }
+);
 
-export default pool;
+Court.hasMany(Booking, { foreignKey: 'court_id' });
+Booking.belongsTo(Court, { foreignKey: 'court_id' });
+
+const DEFAULT_SLOTS = JSON.stringify([
+  '08:00 - 09:00',
+  '09:00 - 10:00',
+  '10:00 - 11:00',
+  '15:00 - 16:00',
+  '16:00 - 17:00',
+  '17:00 - 18:00',
+  '19:00 - 20:00',
+  '20:00 - 21:00'
+]);
+
+// Hubungkan, sinkronkan tabel, dan isi data awal bila kosong
+export async function connectDatabase() {
+  await sequelize.authenticate();
+  await sequelize.sync();
+  console.log('Database PostgreSQL berhasil terhubung dan disinkronkan via Sequelize.');
+
+  if ((await Court.count()) === 0) {
+    await Court.bulkCreate([
+      { name: 'Lapangan Futsal Champion', sport: 'Futsal', price: 120000, location: 'Yogyakarta', facilities: 'Rumput Sintetis, Shower, AC', available_slots: DEFAULT_SLOTS },
+      { name: 'Arena Basket Ballerz', sport: 'Basket', price: 100000, location: 'Yogyakarta', facilities: 'Indoor Parquet, Scoreboard LED', available_slots: DEFAULT_SLOTS },
+      { name: 'Padel Hub Central', sport: 'Padel', price: 150000, location: 'Yogyakarta', facilities: 'Panoramic Glass, Premium Racket', available_slots: DEFAULT_SLOTS },
+      { name: 'Tenis Court Grand', sport: 'Tenis', price: 130000, location: 'Yogyakarta', facilities: 'Hard Court, Floodlight Pro', available_slots: DEFAULT_SLOTS }
+    ]);
+    console.log('Data awal lapangan berhasil diisi.');
+  }
+}
