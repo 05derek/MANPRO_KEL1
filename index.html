@@ -4,68 +4,126 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SportaSync - Platform Pemesanan Lapangan Olahraga</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
       tailwind.config = {
         theme: {
           extend: {
-            colors: {
-              forest: {
-                50: '#f0fdf4',
-                100: '#dcfce7',
-                600: '#16a34a',
-                800: '#166534',
-                900: '#0f3822',
-                950: '#071f12',
-              }
-            }
+            fontFamily: { sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'] },
+            colors: { ink: '#0B0F0E', cream: '#F6F5F1', neon: '#C8F31D' }
           }
         }
       }
     </script>
+    <style>
+      html { scroll-behavior: smooth; }
+      @keyframes floaty { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-12px) } }
+      @keyframes fadeup { from { opacity: 0; transform: translateY(16px) } to { opacity: 1; transform: none } }
+      .floaty { animation: floaty 5s ease-in-out infinite; }
+      .floaty-2 { animation: floaty 6s ease-in-out infinite reverse; }
+      .fadeup { animation: fadeup .5s ease both; }
+      #chat-messages::-webkit-scrollbar { width: 6px; }
+      #chat-messages::-webkit-scrollbar-thumb { background: #d4d4d8; border-radius: 99px; }
+      nav::-webkit-scrollbar { display: none; }
+      details summary::-webkit-details-marker { display: none; }
+    </style>
   </head>
-  <body class="bg-slate-50 text-slate-800 antialiased font-sans flex flex-col min-h-screen">
-    <header class="bg-forest-900 text-white sticky top-0 z-50 shadow-md">
-      <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
-        <div class="flex items-center space-x-3 cursor-pointer" id="logo-btn">
-          <div class="w-10 h-10 rounded-full bg-forest-800 border border-forest-600 flex items-center justify-center font-bold text-xl">⚽</div>
-          <div>
-            <span class="font-bold text-lg tracking-wider" id="app-title-header">SportaSync</span>
-            <span class="text-xs block text-emerald-400">Platform Pemesanan & Asisten AI</span>
+  <body class="bg-cream text-ink antialiased font-sans min-h-screen">
+    <!-- Navbar melayang -->
+    <header class="fixed top-4 inset-x-0 z-40 px-3 sm:px-4">
+      <div class="max-w-5xl mx-auto bg-white/80 backdrop-blur-xl border border-black/5 shadow-lg shadow-black/5 rounded-full pl-2.5 pr-2 h-14 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5 cursor-pointer select-none shrink-0" id="logo-btn">
+          <div class="w-9 h-9 rounded-full bg-ink text-neon flex items-center justify-center">
+            <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
           </div>
+          <span class="hidden sm:inline font-extrabold text-lg tracking-tight" id="app-title-header">SportaSync</span>
         </div>
-        <nav class="hidden md:flex space-x-6 text-sm font-medium">
-          <button id="nav-home" class="text-emerald-400 font-bold border-b-2 border-emerald-400 pb-1">Beranda</button>
-          <button id="nav-catalog" class="hover:text-emerald-300 transition">Katalog Lapangan</button>
-          <button id="nav-chatbot" class="hover:text-emerald-300 transition">Asisten AI</button>
-          <button id="nav-admin" class="hover:text-emerald-300 transition">Admin Pengelola</button>
-          <button id="nav-team" class="hover:text-emerald-300 transition">Tim Proyek</button>
+        <nav class="flex items-center gap-0.5 sm:gap-1 text-xs sm:text-sm font-semibold overflow-x-auto">
+          <button id="nav-home" class="px-3 sm:px-4 py-2 rounded-full whitespace-nowrap bg-ink text-white transition">Beranda</button>
+          <button id="nav-catalog" class="px-3 sm:px-4 py-2 rounded-full whitespace-nowrap text-zinc-600 hover:bg-zinc-100 transition">Katalog</button>
+          <button id="nav-schedule" class="px-3 sm:px-4 py-2 rounded-full whitespace-nowrap text-zinc-600 hover:bg-zinc-100 transition">Cek Jadwal</button>
+          <button id="nav-orders" class="px-3 sm:px-4 py-2 rounded-full whitespace-nowrap text-zinc-600 hover:bg-zinc-100 transition">Pesanan Saya</button>
         </nav>
-        <div class="flex items-center space-x-2">
-          <span class="text-xs bg-emerald-800 text-emerald-100 px-3 py-1 rounded-full font-medium">Kelompok 1 - Kelas A</span>
-        </div>
       </div>
     </header>
 
-    <main class="flex-grow" id="main-content"></main>
+    <main id="main-content" class="pt-24 pb-28"></main>
 
-    <div id="booking-modal" class="hidden fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-      <div class="bg-white rounded-3xl max-w-lg w-full p-6 shadow-xl relative">
-        <button id="close-modal-btn" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600 font-bold text-xl">✕</button>
+    <!-- Modal pemesanan -->
+    <div id="booking-modal" class="hidden fixed inset-0 bg-ink/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+      <div class="bg-white rounded-[2rem] max-w-lg w-full max-h-[92vh] overflow-y-auto p-7 shadow-2xl relative fadeup">
+        <button id="close-modal-btn" aria-label="Tutup" class="absolute top-5 right-5 w-9 h-9 rounded-full bg-zinc-100 hover:bg-zinc-200 text-zinc-500 flex items-center justify-center transition">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
         <div id="modal-body"></div>
       </div>
     </div>
 
-    <footer class="bg-forest-950 text-slate-400 py-8 border-t border-forest-900 mt-auto">
-      <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col md:flex-row items-center justify-between gap-4 text-sm">
-        <p id="footer-credits">&copy; 2026 SportaSync &middot; Kelompok 1 Kelas A</p>
-        <div class="flex space-x-6">
-          <span class="hover:text-white cursor-pointer" id="footer-home">Beranda</span>
-          <span class="hover:text-white cursor-pointer" id="footer-catalog">Katalog</span>
-          <span class="hover:text-white cursor-pointer" id="footer-admin">Admin</span>
+    <!-- Bubble Asisten AI -->
+    <button
+      id="ai-bubble"
+      aria-label="Buka Asisten AI"
+      class="fixed bottom-6 left-6 z-40 w-14 h-14 rounded-full bg-ink text-neon shadow-2xl shadow-black/30 flex items-center justify-center transition hover:scale-110 ring-4 ring-neon/40"
+    >
+      <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+    </button>
+
+    <!-- Jendela chat -->
+    <div
+      id="ai-chat"
+      class="hidden fixed bottom-24 left-6 z-40 w-[360px] max-w-[calc(100vw-3rem)] h-[520px] max-h-[calc(100vh-8rem)] bg-white rounded-3xl shadow-2xl shadow-black/20 border border-black/5 flex flex-col overflow-hidden fadeup"
+    >
+      <div class="bg-ink text-white px-5 py-4 flex items-center justify-between">
+        <div class="flex items-center gap-3">
+          <div class="w-10 h-10 rounded-full bg-neon text-ink flex items-center justify-center">
+            <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 17v4M17 19h4"/></svg>
+          </div>
+          <div>
+            <h3 class="font-bold text-sm leading-tight">Asisten AI</h3>
+            <p class="text-[11px] text-neon flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-neon inline-block"></span> Online</p>
+          </div>
+        </div>
+        <button id="ai-close" aria-label="Tutup chat" class="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 transition flex items-center justify-center">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div id="chat-messages" class="flex-grow p-4 overflow-y-auto space-y-3 bg-cream text-sm">
+        <div class="flex items-start gap-2">
+          <div class="w-7 h-7 shrink-0 rounded-full bg-ink text-neon flex items-center justify-center text-[10px] font-bold">AI</div>
+          <div class="bg-white p-3 rounded-2xl rounded-tl-sm shadow-sm max-w-[85%] text-zinc-700">
+            Halo! Saya Asisten AI SportaSync. Ada yang bisa saya bantu seputar pemesanan lapangan?
+          </div>
         </div>
       </div>
-    </footer>
+
+      <div id="chat-suggest" class="px-4 pb-3 pt-1 bg-cream flex flex-wrap gap-2">
+        <button type="button" data-q="Rekomendasikan lapangan futsal" class="text-xs font-semibold bg-white border border-black/5 hover:bg-neon/60 rounded-full px-3 py-1.5 transition">Rekomendasi futsal</button>
+        <button type="button" data-q="Bagaimana cara memesan lapangan?" class="text-xs font-semibold bg-white border border-black/5 hover:bg-neon/60 rounded-full px-3 py-1.5 transition">Cara memesan</button>
+        <button type="button" data-q="Lapangan mana yang paling murah?" class="text-xs font-semibold bg-white border border-black/5 hover:bg-neon/60 rounded-full px-3 py-1.5 transition">Yang paling murah</button>
+      </div>
+
+      <form id="chat-form" class="p-3 bg-white border-t border-zinc-100 flex gap-2">
+        <input
+          type="text"
+          id="chat-input"
+          autocomplete="off"
+          placeholder="Ketik pertanyaan..."
+          class="flex-grow min-w-0 bg-zinc-100 rounded-full px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-ink"
+        />
+        <button
+          type="submit"
+          id="btn-send-chat"
+          aria-label="Kirim"
+          class="bg-ink text-white w-11 h-11 rounded-full flex items-center justify-center transition hover:bg-zinc-800 disabled:opacity-50"
+        >
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/></svg>
+        </button>
+      </form>
+    </div>
 
     <script type="module" src="/src/main.js"></script>
   </body>
