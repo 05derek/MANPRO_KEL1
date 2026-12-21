@@ -2,7 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { Sequelize } from 'sequelize';
-import { Court, Booking, connectDatabase } from './server/db.js';
+import { Court, Booking, connectDatabase, sequelize } from './server/db.js';
 
 dotenv.config();
 
@@ -29,17 +29,67 @@ const parseSlots = (court) => {
   }
 };
 
-const formatBooking = (b) => ({
-  id: b.id,
-  user: b.user_name,
-  court: b.Court ? b.Court.name : 'Lapangan',
-  sport: b.Court ? b.Court.sport : '-',
-  location: b.Court ? b.Court.location : '',
-  date: b.booking_date,
-  time: b.time_slot,
-  amount: b.amount,
-  status: b.status
-});
+// Kode unik untuk mengelompokkan satu pesanan multi-jam
+const genGroupId = () =>
+  'BK-' + Date.now().toString(36).toUpperCase() + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();
+
+const toMin = (t) => {
+  const [h, m] = String(t).split(':').map(Number);
+  return h * 60 + m;
+};
+
+const slotParts = (s) => {
+  const [start, end] = String(s).split(' - ');
+  return { start, end };
+};
+
+// Gabungkan slot berurutan menjadi rentang, misal ['08:00 - 09:00','09:00 - 10:00'] -> '08:00 - 10:00'
+const combineSlots = (slots) => {
+  if (!slots.length) return '';
+  const sorted = [...slots].sort((a, b) => toMin(slotParts(a).start) - toMin(slotParts(b).start));
+  if (sorted.length === 1) return sorted[0];
+  return `${slotParts(sorted[0]).start} - ${slotParts(sorted[sorted.length - 1]).end}`;
+};
+
+// Satu pesanan multi-jam disimpan sebagai beberapa baris (satu baris per jam).
+// Fungsi ini menggabungkannya lagi menjadi satu entri untuk tampilan.
+const groupBookings = (rows) => {
+  const map = new Map();
+  for (const row of rows) {
+    const gid = row.group_id || String(row.id);
+    if (!map.has(gid)) map.set(gid, { gid, rows: [] });
+    map.get(gid).rows.push(row);
+  }
+
+  const out = [];
+  for (const { gid, rows } of map.values()) {
+    const first = rows[0];
+    const court = first.Court || {};
+    out.push({
+      id: gid,
+      user: first.user_name,
+      court: court.name || 'Lapangan',
+      sport: court.sport || '-',
+      location: court.location || '',
+      date: first.booking_date,
+      time: combineSlots(rows.map((r) => r.time_slot)),
+      amount: rows.reduce((sum, r) => sum + (r.amount || 0), 0),
+      status: first.status
+    });
+  }
+  return out;
+};
+
+// Cari grup pesanan berdasarkan group_id, atau (data lama) id utama numerik.
+const findBookingGroup = async (id) => {
+  const rows = await Booking.findAll({ where: { group_id: id } });
+  if (rows.length) return rows;
+  if (/^\d+$/.test(id)) {
+    const single = await Booking.findByPk(Number(id));
+    return single ? [single] : [];
+  }
+  return [];
+};
 
 // Proteksi sederhana untuk endpoint admin (PIN diatur di .env)
 function requireAdmin(req, res, next) {
@@ -64,12 +114,13 @@ app.get('/api/courts', async (req, res) => {
 
 app.get('/api/stats', async (req, res) => {
   try {
-    const [courts, bookings, sports] = await Promise.all([
+    const [courts, grouped, legacy, sports] = await Promise.all([
       Court.count(),
-      Booking.count(),
+      Booking.count({ distinct: true, col: 'group_id', where: { group_id: { [Sequelize.Op.ne]: null } } }),
+      Booking.count({ where: { group_id: null } }),
       Court.count({ distinct: true, col: 'sport' })
     ]);
-    res.json({ courts, bookings, sports });
+    res.json({ courts, bookings: grouped + legacy, sports });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -95,10 +146,17 @@ app.get('/api/availability', async (req, res) => {
 // ---------- Pemesanan ----------
 app.post('/api/bookings', async (req, res) => {
   try {
-    const { court_id, booking_date, time_slot } = req.body;
+    const { court_id, booking_date } = req.body;
     const user_name = String(req.body.user_name || '').trim();
 
-    if (!court_id || !user_name || !booking_date || !time_slot) {
+    // Mendukung satu slot (format lama) maupun banyak slot sekaligus (multi-jam)
+    const requested = Array.isArray(req.body.time_slots) && req.body.time_slots.length
+      ? req.body.time_slots.map((s) => String(s).trim()).filter(Boolean)
+      : req.body.time_slot
+        ? [String(req.body.time_slot).trim()]
+        : [];
+
+    if (!court_id || !user_name || !booking_date || !requested.length) {
       return res.status(400).json({ success: false, message: 'Data pemesanan belum lengkap.' });
     }
     if (!/^\d{4}-\d{2}-\d{2}$/.test(booking_date) || booking_date < todayWIB()) {
@@ -109,32 +167,73 @@ app.post('/api/bookings', async (req, res) => {
     if (!court) {
       return res.status(404).json({ success: false, message: 'Lapangan tidak ditemukan.' });
     }
-    if (!parseSlots(court).includes(time_slot)) {
-      return res.status(400).json({ success: false, message: 'Slot waktu tidak tersedia untuk lapangan ini.' });
+
+    const courtSlots = parseSlots(court);
+    const unique = [...new Set(requested)];
+    if (unique.some((s) => !courtSlots.includes(s))) {
+      return res.status(400).json({ success: false, message: 'Ada slot waktu yang tidak tersedia untuk lapangan ini.' });
     }
 
-    const existing = await Booking.findOne({ where: { court_id, booking_date, time_slot } });
-    if (existing) {
-      return res.status(400).json({ success: false, message: 'Maaf, slot waktu ini sudah dipesan orang lain!' });
+    // Slot harus saling menyambung (jam berurutan tanpa jeda)
+    const sorted = [...unique].sort((a, b) => toMin(slotParts(a).start) - toMin(slotParts(b).start));
+    for (let i = 1; i < sorted.length; i++) {
+      if (slotParts(sorted[i - 1]).end !== slotParts(sorted[i]).start) {
+        return res.status(400).json({ success: false, message: 'Jam yang dipilih harus berurutan tanpa jeda.' });
+      }
     }
 
-    // Harga diambil dari database, bukan dari klien
-    const created = await Booking.create({
-      court_id,
-      user_name,
-      booking_date,
-      time_slot,
-      amount: court.price
-    });
+    const group_id = genGroupId();
+    let createdRows;
+    try {
+      createdRows = await sequelize.transaction(async (t) => {
+        const existing = await Booking.findAll({
+          where: { court_id, booking_date, time_slot: unique },
+          transaction: t
+        });
+        if (existing.length) {
+          const err = new Error(
+            'Maaf, jam berikut sudah dipesan orang lain: ' + existing.map((e) => e.time_slot).join(', ')
+          );
+          err.status = 400;
+          throw err;
+        }
+        return Booking.bulkCreate(
+          unique.map((slot) => ({
+            court_id,
+            user_name,
+            booking_date,
+            time_slot: slot,
+            amount: court.price, // harga per jam diambil dari database, bukan dari klien
+            group_id
+          })),
+          { transaction: t }
+        );
+      });
+    } catch (err) {
+      if (err.status === 400) {
+        return res.status(400).json({ success: false, message: err.message });
+      }
+      if (err.name === 'SequelizeUniqueConstraintError') {
+        return res.status(400).json({ success: false, message: 'Maaf, salah satu jam sudah dipesan orang lain!' });
+      }
+      throw err;
+    }
 
     res.json({
       success: true,
-      data: formatBooking({ ...created.toJSON(), Court: court })
+      data: {
+        id: group_id,
+        user: user_name,
+        court: court.name,
+        sport: court.sport,
+        location: court.location,
+        date: booking_date,
+        time: combineSlots(createdRows.map((r) => r.time_slot)),
+        amount: court.price * createdRows.length,
+        status: 'Terkonfirmasi'
+      }
     });
   } catch (err) {
-    if (err.name === 'SequelizeUniqueConstraintError') {
-      return res.status(400).json({ success: false, message: 'Maaf, slot waktu ini sudah dipesan orang lain!' });
-    }
     res.status(500).json({ success: false, message: err.message });
   }
 });
@@ -150,7 +249,7 @@ app.get('/api/my-bookings', async (req, res) => {
       include: [{ model: Court, attributes: ['name', 'sport', 'location'] }],
       order: [['booking_date', 'DESC'], ['id', 'DESC']]
     });
-    res.json(rows.map(formatBooking));
+    res.json(groupBookings(rows));
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -159,18 +258,18 @@ app.get('/api/my-bookings', async (req, res) => {
 // Pemesan membatalkan pesanannya sendiri (nama harus cocok)
 app.delete('/api/bookings/:id', async (req, res) => {
   try {
-    const booking = await Booking.findByPk(req.params.id);
-    if (!booking) return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
+    const rows = await findBookingGroup(req.params.id);
+    if (!rows.length) return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
 
     const name = String(req.body?.user_name || '').trim().toLowerCase();
-    if (name !== booking.user_name.trim().toLowerCase()) {
+    if (name !== String(rows[0].user_name).trim().toLowerCase()) {
       return res.status(403).json({ success: false, message: 'Nama tidak cocok dengan pemesan.' });
     }
-    if (booking.booking_date < todayWIB()) {
+    if (rows.some((r) => r.booking_date < todayWIB())) {
       return res.status(400).json({ success: false, message: 'Pesanan yang sudah lewat tidak bisa dibatalkan.' });
     }
 
-    await booking.destroy();
+    await Booking.destroy({ where: { id: rows.map((r) => r.id) } });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -195,7 +294,7 @@ app.get('/api/bookings', requireAdmin, async (req, res) => {
       include: [{ model: Court, attributes: ['name', 'sport', 'location'] }],
       order: [['id', 'DESC']]
     });
-    res.json(rows.map(formatBooking));
+    res.json(groupBookings(rows));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -203,8 +302,9 @@ app.get('/api/bookings', requireAdmin, async (req, res) => {
 
 app.delete('/api/admin/bookings/:id', requireAdmin, async (req, res) => {
   try {
-    const deleted = await Booking.destroy({ where: { id: req.params.id } });
-    if (!deleted) return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
+    const rows = await findBookingGroup(req.params.id);
+    if (!rows.length) return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
+    await Booking.destroy({ where: { id: rows.map((r) => r.id) } });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

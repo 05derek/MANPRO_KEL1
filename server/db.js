@@ -35,6 +35,7 @@ export const Booking = sequelize.define(
     booking_date: { type: DataTypes.STRING, allowNull: false },
     time_slot: { type: DataTypes.STRING, allowNull: false },
     amount: { type: DataTypes.INTEGER, allowNull: false },
+    group_id: { type: DataTypes.STRING, allowNull: true },
     status: { type: DataTypes.STRING, defaultValue: 'Terkonfirmasi' }
   },
   {
@@ -61,6 +62,22 @@ const DEFAULT_SLOTS = JSON.stringify([
 export async function connectDatabase() {
   await sequelize.authenticate();
   await sequelize.sync();
+
+  // Migrasi ringan: tambah kolom group_id untuk mendukung pemesanan multi-jam.
+  // Aman dijalankan berulang kali (dilewati jika kolom sudah ada).
+  try {
+    const table = await sequelize.getQueryInterface().describeTable(Booking.getTableName());
+    if (!table.group_id) {
+      await sequelize.getQueryInterface().addColumn(Booking.getTableName(), 'group_id', {
+        type: DataTypes.STRING,
+        allowNull: true
+      });
+      console.log('Kolom group_id berhasil ditambahkan ke tabel booking.');
+    }
+  } catch (e) {
+    console.warn('Perhatian: tidak bisa menambahkan kolom group_id otomatis:', e.message);
+  }
+
   console.log('Database PostgreSQL berhasil terhubung dan disinkronkan via Sequelize.');
 
   if ((await Court.count()) === 0) {

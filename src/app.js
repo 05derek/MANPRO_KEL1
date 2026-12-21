@@ -56,7 +56,7 @@ let adminPin = sessionStorage.getItem('sporta_admin_pin') || '';
 let adminError = '';
 let adminView = 'bookings';
 let schedule = { courtId: null, date: null, booked: [] };
-let bookingState = { date: null, slot: null, booked: [] };
+let bookingState = { date: null, startSlot: null, endSlot: null, booked: [] };
 let chatHistory = [];
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1024,7 +1024,7 @@ async function openBooking(courtId, presetDate, presetSlot) {
   activeCourt = courtsData.find((c) => c.id === courtId);
   if (!activeCourt) return;
 
-  bookingState = { date: presetDate || todayStr(), slot: presetSlot || null, booked: [] };
+  bookingState = { date: presetDate || todayStr(), startSlot: presetSlot || null, endSlot: presetSlot || null, booked: [] };
   renderBookingModal();
   document.getElementById('booking-modal')?.classList.remove('hidden');
   await refreshModalSlots();
@@ -1056,12 +1056,17 @@ function renderBookingModal() {
         <input type="date" id="book-date" value="${bookingState.date}" min="${todayStr()}" required class="${inputCls}"/>
       </div>
       <div>
-        <label class="block text-xs font-bold text-zinc-500 uppercase mb-1.5">Pilih Jam</label>
-        <div id="slot-grid" class="grid grid-cols-2 gap-2"></div>
+        <label class="block text-xs font-bold text-zinc-500 uppercase mb-1.5">Jam Mulai</label>
+        <select id="slot-start" class="${inputCls}"></select>
       </div>
+      <div>
+        <label class="block text-xs font-bold text-zinc-500 uppercase mb-1.5">Jam Selesai</label>
+        <select id="slot-end" class="${inputCls}"></select>
+      </div>
+      <p id="slot-summary" class="text-xs text-zinc-500"></p>
       <div class="flex items-center justify-between pt-2">
         <span class="text-sm text-zinc-500">Total</span>
-        <span class="text-2xl font-extrabold">${rupiah(activeCourt.price)}</span>
+        <span id="book-total" class="text-2xl font-extrabold">${rupiah(activeCourt.price)}</span>
       </div>
       <button type="submit" id="book-submit" class="w-full bg-ink hover:bg-zinc-800 text-white font-bold py-4 rounded-full transition">Konfirmasi Pesanan</button>
     </form>
@@ -1072,43 +1077,105 @@ function renderBookingModal() {
   document.getElementById('book-date').addEventListener('change', async (e) => {
     if (!e.target.value) return;
     bookingState.date = e.target.value;
-    bookingState.slot = null;
+    bookingState.startSlot = null;
+    bookingState.endSlot = null;
     await refreshModalSlots();
   });
+  document.getElementById('slot-start').addEventListener('change', (e) => {
+    bookingState.startSlot = e.target.value || null;
+    bookingState.endSlot = null;
+    paintSlots();
+  });
+  document.getElementById('slot-end').addEventListener('change', (e) => {
+    bookingState.endSlot = e.target.value || null;
+    paintSlots();
+  });
   document.getElementById('booking-form').addEventListener('submit', submitBooking);
+}
+
+function selectedSlots() {
+  const slots = getSlots(activeCourt);
+  const a = slots.indexOf(bookingState.startSlot);
+  const b = slots.indexOf(bookingState.endSlot);
+  if (a < 0 || b < 0 || b < a) return [];
+  return slots.slice(a, b + 1);
+}
+
+// Rentang slot yang saling menyambung mulai dari startSlot (berhenti saat ada jeda jam)
+function contiguousRunFrom(startSlot) {
+  const slots = getSlots(activeCourt);
+  const idx = slots.indexOf(startSlot);
+  if (idx < 0) return [];
+  const run = [slots[idx]];
+  for (let i = idx + 1; i < slots.length; i++) {
+    const prevEnd = run[run.length - 1].split(' - ')[1];
+    const curStart = slots[i].split(' - ')[0];
+    if (curStart !== prevEnd) break;
+    run.push(slots[i]);
+  }
+  return run;
 }
 
 async function refreshModalSlots() {
   const r = await api(`/api/availability?court_id=${activeCourt.id}&date=${bookingState.date}`);
   bookingState.booked = r.ok ? r.data.booked || [] : [];
-  if (bookingState.slot && bookingState.booked.includes(bookingState.slot)) bookingState.slot = null;
+  if (bookingState.startSlot && bookingState.booked.includes(bookingState.startSlot)) {
+    bookingState.startSlot = null;
+    bookingState.endSlot = null;
+  } else if (bookingState.endSlot && bookingState.booked.includes(bookingState.endSlot)) {
+    bookingState.endSlot = null;
+  }
   paintSlots();
 }
 
 function paintSlots() {
-  const grid = document.getElementById('slot-grid');
-  if (!grid || !activeCourt) return;
+  const startSel = document.getElementById('slot-start');
+  const endSel = document.getElementById('slot-end');
+  if (!startSel || !endSel || !activeCourt) return;
 
-  grid.innerHTML = getSlots(activeCourt).map((s) => {
-    const taken = bookingState.booked.includes(s);
-    const chosen = bookingState.slot === s;
-    if (taken) return `<div class="rounded-xl bg-zinc-100 text-zinc-400 text-xs font-semibold py-3 text-center">${esc(s)}<div class="text-[10px] uppercase">Terisi</div></div>`;
-    return `<button type="button" data-pick="${esc(s)}" class="rounded-xl text-xs font-semibold py-3 text-center transition ${chosen ? 'bg-ink text-white' : 'bg-cream hover:bg-neon/60'}">${esc(s)}</button>`;
-  }).join('');
+  const slots = getSlots(activeCourt);
+  const isTaken = (s) => bookingState.booked.includes(s);
 
-  grid.querySelectorAll('[data-pick]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      bookingState.slot = btn.dataset.pick;
-      paintSlots();
-    });
-  });
+  // Jam mulai: semua slot, yang terisi dinonaktifkan
+  startSel.innerHTML = `<option value="">-- Pilih jam mulai --</option>` +
+    slots.map((s) =>
+      `<option value="${esc(s)}" ${bookingState.startSlot === s ? 'selected' : ''} ${isTaken(s) ? 'disabled' : ''}>${esc(s)}${isTaken(s) ? ' (terisi)' : ''}</option>`
+    ).join('');
+
+  // Jam selesai: hanya slot yang menyambung dari jam mulai, dan tidak melewati slot terisi
+  const run = bookingState.startSlot ? contiguousRunFrom(bookingState.startSlot) : [];
+  endSel.innerHTML = `<option value="">-- Pilih jam selesai --</option>` +
+    run.map((s) => {
+      const idx = run.indexOf(s);
+      const spanTaken = run.slice(0, idx + 1).some(isTaken);
+      return `<option value="${esc(s)}" ${bookingState.endSlot === s ? 'selected' : ''} ${spanTaken ? 'disabled' : ''}>${esc(s)}${spanTaken ? ' (terisi)' : ''}</option>`;
+    }).join('');
+  endSel.disabled = !run.length;
+
+  const chosen = selectedSlots();
+  const hours = chosen.length;
+  const summary = document.getElementById('slot-summary');
+  const totalEl = document.getElementById('book-total');
+  if (summary) {
+    summary.textContent = hours
+      ? `${hours} jam · ${chosen[0].split(' - ')[0]} - ${chosen[chosen.length - 1].split(' - ')[1]}`
+      : 'Minimal 1 jam. Pilih jam mulai lalu jam selesai.';
+  }
+  if (totalEl) totalEl.textContent = rupiah(activeCourt.price * hours);
 }
 
 async function submitBooking(e) {
   e.preventDefault();
   const name = document.getElementById('book-name').value.trim();
   if (!name) return toast('Nama pemesan wajib diisi', 'err');
-  if (!bookingState.slot) return toast('Pilih jam terlebih dahulu', 'err');
+
+  const slots = selectedSlots();
+  if (!slots.length) return toast('Pilih jam mulai dan jam selesai (minimal 1 jam)', 'err');
+  if (slots.some((s) => bookingState.booked.includes(s))) {
+    toast('Ada jam yang sudah dipesan di rentang tersebut', 'err');
+    await refreshModalSlots();
+    return;
+  }
 
   const btn = document.getElementById('book-submit');
   btn.disabled = true;
@@ -1120,7 +1187,7 @@ async function submitBooking(e) {
       court_id: activeCourt.id,
       user_name: name,
       booking_date: bookingState.date,
-      time_slot: bookingState.slot
+      time_slots: slots
     }
   });
 
