@@ -36,7 +36,7 @@ export const Booking = sequelize.define(
     time_slot: { type: DataTypes.STRING, allowNull: false },
     amount: { type: DataTypes.INTEGER, allowNull: false },
     group_id: { type: DataTypes.STRING, allowNull: true },
-    status: { type: DataTypes.STRING, defaultValue: 'Terkonfirmasi' }
+    status: { type: DataTypes.STRING, defaultValue: 'Menunggu Pembayaran' }
   },
   {
     // Cegah double-booking di level database

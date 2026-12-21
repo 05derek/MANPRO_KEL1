@@ -58,6 +58,7 @@ let adminView = 'bookings';
 let schedule = { courtId: null, date: null, booked: [] };
 let bookingState = { date: null, startSlot: null, endSlot: null, booked: [] };
 let chatHistory = [];
+let paymentTimer = null;
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const rupiah = (n) => 'Rp ' + Number(n || 0).toLocaleString('id-ID');
@@ -1195,6 +1196,7 @@ async function submitBooking(e) {
     localStorage.setItem('sporta_name', name);
     fetchStats();
     showTicket(r.data.data);
+    initPayment(r.data.data.id, r.data.data.amount);
   } else {
     toast(r.data.message || 'Gagal menyimpan pesanan', 'err');
     btn.disabled = false;
@@ -1210,7 +1212,7 @@ function showTicket(b) {
   modalBody.innerHTML = `
     <div class="text-center">
       <div class="w-16 h-16 mx-auto rounded-full bg-neon text-ink flex items-center justify-center">${ic('check', 'w-8 h-8', 3)}</div>
-      <h2 class="mt-4 text-2xl font-extrabold">Pesanan Terkonfirmasi</h2>
+      <h2 class="mt-4 text-2xl font-extrabold">Pesanan Dibuat</h2>
       <p class="text-sm text-zinc-500 mt-1">Kode pesanan #${b.id}</p>
     </div>
     <div class="mt-6 bg-cream rounded-2xl p-5 space-y-3 text-sm">
@@ -1220,6 +1222,11 @@ function showTicket(b) {
       <div class="flex justify-between gap-4"><span class="text-zinc-500">Atas nama</span><span class="font-bold">${esc(b.user)}</span></div>
       <div class="flex justify-between gap-4 pt-3 border-t border-zinc-200"><span class="text-zinc-500">Total</span><span class="font-extrabold text-base">${rupiah(b.amount)}</span></div>
     </div>
+
+    <div id="payment-box" class="mt-5 bg-white rounded-2xl border border-black/5 p-5 text-center">
+      <div class="text-sm text-zinc-500">Menyiapkan pembayaran...</div>
+    </div>
+
     <div class="mt-6 grid grid-cols-2 gap-3">
       <button id="ticket-orders" class="bg-ink text-white font-bold py-3.5 rounded-full hover:bg-zinc-800 transition">Lihat Pesanan</button>
       <button id="ticket-close" class="bg-cream font-bold py-3.5 rounded-full hover:bg-zinc-200 transition">Selesai</button>
@@ -1233,7 +1240,106 @@ function showTicket(b) {
   });
 }
 
+/* ===================== Pembayaran (Midtrans QRIS) ===================== */
+
+function clearPaymentTimer() {
+  if (paymentTimer) {
+    clearInterval(paymentTimer);
+    paymentTimer = null;
+  }
+}
+
+function initPayment(orderId, amount) {
+  clearPaymentTimer();
+  const box = document.getElementById('payment-box');
+  if (!box) return;
+
+  api('/api/payments/qris', {
+    method: 'POST',
+    body: { order_id: orderId, gross_amount: amount }
+  }).then((r) => {
+    if (r.ok && r.data.success && r.data.data.qr_image) {
+      renderPaymentQR(box, r.data.data);
+      pollPaymentStatus(orderId);
+    } else {
+      renderPaymentError(box, (r.data && r.data.message) || 'Gagal membuat pembayaran.');
+    }
+  });
+}
+
+function renderPaymentQR(box, data) {
+  box.innerHTML = `
+    <div class="text-sm font-bold text-ink mb-1">Scan QR untuk membayar</div>
+    <div class="text-xs text-zinc-500 mb-3">GoPay &middot; OVO &middot; DANA &middot; ShopeePay &middot; LinkAja &middot; m-banking</div>
+    <img src="${data.qr_image}" alt="QRIS" class="w-52 h-52 mx-auto rounded-xl border border-zinc-100"/>
+    <div class="mt-3 text-sm font-bold">${rupiah(Number(data.gross_amount))}</div>
+    <div class="text-xs text-zinc-500 mt-1">Status: <span id="pay-status" class="font-semibold">Menunggu Pembayaran</span></div>
+    <div class="text-[11px] text-zinc-400 mt-2">QR berlaku sekitar 15 menit. Status akan ter-update otomatis setelah kamu membayar.</div>
+  `;
+}
+
+function renderPaymentError(box, msg) {
+  box.innerHTML = `
+    <div class="text-sm font-semibold text-red-600">Pembayaran belum bisa dibuat</div>
+    <div class="text-xs text-zinc-500 mt-1">${esc(msg)}</div>
+  `;
+}
+
+function paymentStatusLabel(st) {
+  const m = {
+    settlement: 'Lunas',
+    capture: 'Lunas',
+    pending: 'Menunggu Pembayaran',
+    expire: 'Kadaluarsa',
+    deny: 'Gagal',
+    cancel: 'Dibatalkan',
+    failure: 'Gagal'
+  };
+  return m[st] || 'Menunggu Pembayaran';
+}
+
+function pollPaymentStatus(orderId) {
+  clearPaymentTimer();
+  let attempts = 0;
+  const MAX_ATTEMPTS = 225; // 225 x 4 detik = 15 menit
+  paymentTimer = setInterval(async () => {
+    attempts++;
+    if (attempts > MAX_ATTEMPTS) {
+      clearPaymentTimer();
+      return;
+    }
+    const r = await api(`/api/payments/status/${orderId}`);
+    if (!r.ok || !r.data.success) return;
+
+    const st = r.data.data.transaction_status;
+    const el = document.getElementById('pay-status');
+    if (el) el.textContent = paymentStatusLabel(st);
+
+    const box = document.getElementById('payment-box');
+    if (st === 'settlement' || st === 'capture') {
+      clearPaymentTimer();
+      if (box) {
+        box.innerHTML = `
+          <div class="w-14 h-14 mx-auto rounded-full bg-neon text-ink flex items-center justify-center">${ic('check', 'w-7 h-7', 3)}</div>
+          <div class="mt-2 text-sm font-bold">Pembayaran Berhasil</div>
+          <div class="text-xs text-zinc-500 mt-1">Pesanan kamu sudah Lunas. Sampai jumpa di lapangan!</div>
+        `;
+      }
+    } else if (st === 'expire' || st === 'deny' || st === 'cancel' || st === 'failure') {
+      clearPaymentTimer();
+      if (box) {
+        const txt = st === 'expire' ? 'QR kadaluarsa. Silakan buat ulang pesanan.' : 'Pembayaran gagal atau dibatalkan.';
+        box.innerHTML = `
+          <div class="text-sm font-semibold text-red-600">${txt}</div>
+          <div class="text-xs text-zinc-500 mt-1">Kamu bisa memesan ulang lewat Katalog.</div>
+        `;
+      }
+    }
+  }, 4000);
+}
+
 function closeModal() {
+  clearPaymentTimer();
   document.getElementById('booking-modal')?.classList.add('hidden');
   if (currentTab === 'schedule') loadAvailability().then(renderContent);
 }

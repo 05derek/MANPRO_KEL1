@@ -3,12 +3,53 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import { Sequelize } from 'sequelize';
 import { Court, Booking, connectDatabase, sequelize } from './server/db.js';
+import midtransClient from 'midtrans-client';
 
 dotenv.config();
 
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+// ---------- Midtrans (pembayaran QRIS) ----------
+const MIDTRANS_SERVER_KEY = process.env.MIDTRANS_SERVER_KEY || '';
+const MIDTRANS_IS_PRODUCTION = !MIDTRANS_SERVER_KEY.startsWith('SB-');
+const MIDTRANS_BASE_URL = MIDTRANS_IS_PRODUCTION
+  ? 'https://api.midtrans.com'
+  : 'https://api.sandbox.midtrans.com';
+
+const midtransAuth = () => 'Basic ' + Buffer.from(MIDTRANS_SERVER_KEY + ':').toString('base64');
+
+// Map status transaksi Midtrans -> status booking di database
+const MIDTRANS_STATUS_MAP = {
+  capture: 'Lunas',
+  settlement: 'Lunas',
+  pending: 'Menunggu Pembayaran',
+  deny: 'Gagal',
+  cancel: 'Dibatalkan',
+  expire: 'Kadaluarsa',
+  failure: 'Gagal',
+  refund: 'Direfund',
+  partial_refund: 'Direfund'
+};
+
+const updateBookingPaymentStatus = async (orderId, transactionStatus) => {
+  const status = MIDTRANS_STATUS_MAP[transactionStatus] || 'Menunggu Pembayaran';
+  await Booking.update({ status }, { where: { group_id: orderId } });
+};
+
+// Batalkan transaksi Midtrans yang masih pending (best-effort, tidak mengganggu proses utama)
+const cancelMidtransOrder = async (orderId) => {
+  if (!MIDTRANS_SERVER_KEY) return;
+  try {
+    await fetch(`${MIDTRANS_BASE_URL}/v2/${encodeURIComponent(orderId)}/cancel`, {
+      method: 'POST',
+      headers: { Authorization: midtransAuth(), 'Content-Type': 'application/json', Accept: 'application/json' }
+    });
+  } catch (e) {
+    console.warn('Gagal membatalkan transaksi Midtrans:', e.message);
+  }
+};
 
 const SPORTS = ['Futsal', 'Basket', 'Padel', 'Tenis'];
 const DEFAULT_SLOTS = [
@@ -230,9 +271,121 @@ app.post('/api/bookings', async (req, res) => {
         date: booking_date,
         time: combineSlots(createdRows.map((r) => r.time_slot)),
         amount: court.price * createdRows.length,
-        status: 'Terkonfirmasi'
+        status: 'Menunggu Pembayaran'
       }
     });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ---------- Pembayaran Midtrans (QRIS) ----------
+
+// Buat transaksi QRIS untuk sebuah pesanan (order_id = group_id pesanan)
+app.post('/api/payments/qris', async (req, res) => {
+  try {
+    if (!MIDTRANS_SERVER_KEY) {
+      return res.status(500).json({ success: false, message: 'MIDTRANS_SERVER_KEY belum diatur di file .env.' });
+    }
+    const order_id = String(req.body.order_id || '').trim();
+    const gross_amount = parseInt(req.body.gross_amount, 10);
+    if (!order_id || !Number.isInteger(gross_amount) || gross_amount <= 0) {
+      return res.status(400).json({ success: false, message: 'order_id dan gross_amount wajib diisi.' });
+    }
+
+    const chargeRes = await fetch(`${MIDTRANS_BASE_URL}/v2/charge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: midtransAuth(), Accept: 'application/json' },
+      body: JSON.stringify({
+        payment_type: 'qris',
+        transaction_details: { order_id, gross_amount }
+      })
+    });
+    const charge = await chargeRes.json().catch(() => ({}));
+
+    if (!chargeRes.ok) {
+      const raw = charge.status_message || charge.error || (Array.isArray(charge.error_messages) && charge.error_messages.join(', '));
+      const detail = raw
+        ? `${raw}. Periksa kembali Server Key Midtrans di file .env.`
+        : 'Gagal membuat transaksi QRIS. Periksa kembali Server Key Midtrans di file .env.';
+      return res.status(chargeRes.status || 500).json({ success: false, message: detail });
+    }
+
+    // Ambil gambar QR dari actions[].url (memerlukan Server Key)
+    let qr_image = null;
+    const qrAction = Array.isArray(charge.actions) ? charge.actions.find((a) => a.name === 'generate-qr-code') : null;
+    if (qrAction && qrAction.url) {
+      try {
+        const imgRes = await fetch(qrAction.url, { headers: { Authorization: midtransAuth() } });
+        if (imgRes.ok) {
+          const buf = Buffer.from(await imgRes.arrayBuffer());
+          qr_image = 'data:image/png;base64,' + buf.toString('base64');
+        }
+      } catch (e) {
+        console.warn('Gagal mengambil gambar QR:', e.message);
+      }
+    }
+
+    res.json({
+      success: true,
+      data: {
+        order_id: charge.order_id,
+        transaction_id: charge.transaction_id,
+        transaction_status: charge.transaction_status,
+        gross_amount: charge.gross_amount,
+        acquirer: charge.acquirer || null,
+        qr_image
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// Cek status pembayaran (dipanggil frontend secara periodik)
+app.get('/api/payments/status/:order_id', async (req, res) => {
+  try {
+    if (!MIDTRANS_SERVER_KEY) {
+      return res.status(500).json({ success: false, message: 'MIDTRANS_SERVER_KEY belum diatur di file .env.' });
+    }
+    const order_id = req.params.order_id;
+    const sRes = await fetch(`${MIDTRANS_BASE_URL}/v2/${encodeURIComponent(order_id)}/status`, {
+      method: 'GET',
+      headers: { Authorization: midtransAuth(), Accept: 'application/json' }
+    });
+    const status = await sRes.json().catch(() => ({}));
+
+    if (!sRes.ok) {
+      const raw = status.status_message || status.error;
+      return res.status(sRes.status || 500).json({ success: false, message: raw || 'Gagal cek status pembayaran.' });
+    }
+
+    await updateBookingPaymentStatus(order_id, status.transaction_status);
+
+    res.json({
+      success: true,
+      data: {
+        order_id: status.order_id,
+        transaction_status: status.transaction_status,
+        settlement_time: status.settlement_time || null,
+        payment_type: status.payment_type,
+        gross_amount: status.gross_amount
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// Webhook notifikasi dari Midtrans (dipakai saat production / via ngrok)
+app.post('/api/payments/notification', async (req, res) => {
+  try {
+    const { order_id, transaction_status } = req.body || {};
+    if (!order_id || !transaction_status) {
+      return res.status(400).json({ success: false, message: 'Notifikasi tidak valid.' });
+    }
+    await updateBookingPaymentStatus(order_id, transaction_status);
+    res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -269,6 +422,7 @@ app.delete('/api/bookings/:id', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Pesanan yang sudah lewat tidak bisa dibatalkan.' });
     }
 
+    await cancelMidtransOrder(req.params.id);
     await Booking.destroy({ where: { id: rows.map((r) => r.id) } });
     res.json({ success: true });
   } catch (err) {
@@ -304,6 +458,7 @@ app.delete('/api/admin/bookings/:id', requireAdmin, async (req, res) => {
   try {
     const rows = await findBookingGroup(req.params.id);
     if (!rows.length) return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
+    await cancelMidtransOrder(req.params.id);
     await Booking.destroy({ where: { id: rows.map((r) => r.id) } });
     res.json({ success: true });
   } catch (err) {
