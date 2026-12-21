@@ -1,5 +1,6 @@
 const ENV = { APP_TITLE: 'SportaSync' };
-const API_URL = 'http://localhost:5000';
+// URL backend: bisa di-override via env VITE_API_URL (untuk deployment), default localhost untuk development
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 
 const SPORTS = ['Futsal', 'Basket', 'Padel', 'Tenis'];
 const SPORT_THEME = {
